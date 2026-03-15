@@ -1,0 +1,285 @@
+import numpy as np
+from collections import defaultdict
+
+class Optimizer:
+    def __init__(self):
+        self.m_w = {}
+        self.v_w = {}
+        self.m_b = {}
+        self.v_b = {}
+        self.t = {}
+
+    def update(self, optimizer_type, layer, w, dw, b, db, learning_rate=0.001, beta1=0.9, beta2=0.999, eps=1e-8):
+        if layer not in self.m_w:
+            self.m_w[layer] = np.zeros_like(w)
+            self.v_w[layer] = np.zeros_like(w)
+            self.m_b[layer] = np.zeros_like(b)
+            self.v_b[layer] = np.zeros_like(b)
+            self.t[layer] = 0
+
+        self.t[layer] += 1
+
+        if optimizer_type == 'adam':
+            self.m_w[layer] = beta1 * self.m_w[layer] + (1 - beta1) * dw
+            self.m_b[layer] = beta1 * self.m_b[layer] + (1 - beta1) * db
+            self.v_w[layer] = beta2 * self.v_w[layer] + (1 - beta2) * (dw ** 2)
+            self.v_b[layer] = beta2 * self.v_b[layer] + (1 - beta2) * (db ** 2)
+
+            m_w_hat = self.m_w[layer] / (1 - beta1 ** self.t[layer])
+            m_b_hat = self.m_b[layer] / (1 - beta1 ** self.t[layer])
+            v_w_hat = self.v_w[layer] / (1 - beta2 ** self.t[layer])
+            v_b_hat = self.v_b[layer] / (1 - beta2 ** self.t[layer])
+
+            w -= learning_rate * m_w_hat / (np.sqrt(v_w_hat) + eps)
+            b -= learning_rate * m_b_hat / (np.sqrt(v_b_hat) + eps)
+
+        elif optimizer_type == 'rmsprop':
+            decay = beta1
+            self.v_w[layer] = decay * self.v_w[layer] + (1 - decay) * (dw ** 2)
+            self.v_b[layer] = decay * self.v_b[layer] + (1 - decay) * (db ** 2)
+            w -= learning_rate * dw / (np.sqrt(self.v_w[layer]) + eps)
+            b -= learning_rate * db / (np.sqrt(self.v_b[layer]) + eps)
+
+        elif optimizer_type == 'momentum':
+            self.v_w[layer] = beta1 * self.v_w[layer] + learning_rate * dw
+            self.v_b[layer] = beta1 * self.v_b[layer] + learning_rate * db
+            w -= self.v_w[layer]
+            b -= self.v_b[layer]
+
+        elif optimizer_type == 'sgd':
+            w -= learning_rate * dw
+            b -= learning_rate * db
+
+        else:
+            raise ValueError("Unsupported optimizer")
+
+        return w, b
+
+
+class CNN:
+    def __init__(self, input_shape=None, init_method='he', loss='binary_crossentropy', optimizer='adam'):
+        self.input_shape = input_shape  # Example: (height, width, channels)
+        self.init_method = init_method
+        self.loss = loss
+        self.optimizer_type = optimizer
+        self.layers = []  # Store type, params
+        self.weights = []
+        self.biases = []
+        self.activations = []
+        self.forward_cache = []
+        self.z_cache = []
+        self.pool_positions = []  # For maxpool backprop
+        self.opt = Optimizer()
+    def _init_weight(self, shape):
+        if self.init_method == 'he':
+            std = np.sqrt(2 / np.prod(shape[:-1]))
+        elif self.init_method == 'xavier':
+            std = np.sqrt(6 / sum(shape))
+        else:
+            raise ValueError("Unsupported init method")
+        return np.random.uniform(-std, std, size=shape)
+
+    def _activate(self, x, activation):
+        if activation == 'relu':
+            return np.maximum(0, x)
+        elif activation == 'leakyrelu':
+            return np.where(x > 0, x, 0.01 * x)
+        elif activation == 'sigmoid':
+            x = np.clip(x, -500, 500)
+            return 1 / (1 + np.exp(-x))
+        elif activation == 'tanh':
+            return np.tanh(x)
+        elif activation == 'softmax':
+            exp_x = np.exp(x - np.max(x, axis=1, keepdims=True))
+            return exp_x / np.sum(exp_x, axis=1, keepdims=True)
+        elif activation == 'linear':
+            return x
+        else:
+            raise ValueError("Unsupported activation")
+
+    def _activation_derivative(self, z, activation):
+        if activation == 'relu':
+            return (z > 0).astype(float)
+        elif activation == 'leakyrelu':
+            return np.where(z > 0, 1, 0.01)
+        elif activation == 'sigmoid':
+            s = self._activate(z, 'sigmoid')
+            return s * (1 - s)
+        elif activation == 'tanh':
+            return 1 - np.tanh(z) ** 2
+        elif activation in ['linear', 'softmax']:
+            return np.ones_like(z)
+        else:
+            raise ValueError("Unsupported activation")
+
+    def add_conv2d(self, filters, kernel_size=(3, 3), activation='relu'):
+        in_channels = self.input_shape[2] if not self.layers else self.layers[-1]['filters']
+        kernel_shape = (kernel_size[0], kernel_size[1], in_channels, filters)
+        self.weights.append(self._init_weight(kernel_shape))
+        self.biases.append(np.zeros((filters,)))
+        self.layers.append({'type': 'conv2d', 'filters': filters, 'kernel': kernel_size})
+        self.activations.append(activation)
+        self.pool_positions.append(None)
+        self.input_shape = (self.input_shape[0] - kernel_size[0] + 1,
+                            self.input_shape[1] - kernel_size[1] + 1, filters)
+
+    def add_maxpool(self, pool_size=(2, 2), stride=(2, 2)):
+        self.layers.append({'type': 'maxpool', 'pool_size': pool_size, 'stride': stride})
+        self.weights.append(None)
+        self.biases.append(None)
+        self.activations.append('linear')  # Pooling has no activation
+        self.pool_positions.append(None)
+        H = (self.input_shape[0] - pool_size[0]) // stride[0] + 1
+        W = (self.input_shape[1] - pool_size[1]) // stride[1] + 1
+        self.input_shape = (H, W, self.input_shape[2])
+
+    def add_flatten(self):
+        self.layers.append({'type': 'flatten'})
+        self.weights.append(None)
+        self.biases.append(None)
+        self.activations.append('linear')
+        self.pool_positions.append(None)
+        self.input_shape = (np.prod(self.input_shape),)
+
+    def add_dense(self, units, activation='relu'):
+        in_units = self.input_shape[0]
+        self.weights.append(self._init_weight((in_units, units)))
+        self.biases.append(np.zeros((units,)))
+        self.layers.append({'type': 'dense'})
+        self.activations.append(activation)
+        self.pool_positions.append(None)
+        self.input_shape = (units,)
+
+    def forward(self, X):
+        self.forward_cache = [X]
+        self.z_cache = []
+        self.pool_positions = [None] * len(self.layers)
+
+        A = X
+        for i, layer in enumerate(self.layers):
+            if layer['type'] == 'conv2d':
+                A = self._conv2d_forward(A, self.weights[i], self.biases[i])
+            elif layer['type'] == 'maxpool':
+                A = self._maxpool_forward(A, layer['pool_size'], layer['stride'], i)
+            elif layer['type'] == 'flatten':
+                A = A.reshape(A.shape[0], -1)
+            elif layer['type'] == 'dense':
+                A = np.dot(A, self.weights[i]) + self.biases[i]
+            else:
+                raise ValueError("Unsupported layer type")
+            self.z_cache.append(A)
+            A = self._activate(A, self.activations[i])
+            self.forward_cache.append(A)
+        return A
+
+    def _conv2d_forward(self, X, W, b):
+        batch_size, H, W_in, C_in = X.shape
+        kH, kW, C_in, F = W.shape
+        H_out = H - kH + 1
+        W_out = W_in - kW + 1
+        out = np.zeros((batch_size, H_out, W_out, F))
+        for n in range(batch_size):
+            for f in range(F):
+                for i in range(H_out):
+                    for j in range(W_out):
+                        out[n, i, j, f] = np.sum(X[n, i:i+kH, j:j+kW, :] * W[:, :, :, f])
+                out[n, :, :, f] += b[f]
+        return out
+
+    def _maxpool_forward(self, X, pool_size, stride, layer_idx):
+        batch_size, H, W, C = X.shape
+        pH, pW = pool_size
+        sH, sW = stride
+        H_out = (H - pH) // sH + 1
+        W_out = (W - pW) // sW + 1
+        out = np.zeros((batch_size, H_out, W_out, C))
+        positions = []
+
+        for n in range(batch_size):
+            pos_n = []
+            for c in range(C):
+                pos_c = np.zeros((H_out, W_out, 2), dtype=int)
+                for i in range(H_out):
+                    for j in range(W_out):
+                        patch = X[n, i*sH:i*sH+pH, j*sW:j*sW+pW, c]
+                        idx = np.unravel_index(np.argmax(patch), patch.shape)
+                        out[n, i, j, c] = patch[idx]
+                        pos_c[i, j] = (i*sH + idx[0], j*sW + idx[1])
+                pos_n.append(pos_c)
+            positions.append(pos_n)
+        self.pool_positions[layer_idx] = positions
+        return out
+
+    def _loss_derivative(self, y_true, y_pred):
+        m = y_true.shape[0]
+        if self.loss in ['binary_crossentropy', 'categorical_crossentropy']:
+            return (y_pred - y_true) / m
+        elif self.loss == 'mse':
+            return 2 * (y_pred - y_true) / m
+        else:
+            raise ValueError("Unsupported loss")
+
+
+    def backward(self, y_true, learning_rate=0.001):
+        delta = self._loss_derivative(y_true, self.forward_cache[-1])
+        for i in reversed(range(len(self.layers))):
+            Z = self.z_cache[i]
+            A_prev = self.forward_cache[i]
+            delta *= self._activation_derivative(Z, self.activations[i])
+
+            layer = self.layers[i]
+
+            if layer['type'] == 'dense':
+                dW = A_prev.T.dot(delta)
+                db = np.sum(delta, axis=0, keepdims=True)
+                self.weights[i], self.biases[i] = self.opt.update(
+                    self.optimizer_type, i, self.weights[i], dW, self.biases[i], db, learning_rate
+                )
+                delta = delta.dot(self.weights[i].T)
+
+            elif layer['type'] == 'flatten':
+                delta = delta.reshape(A_prev.shape)
+
+            elif layer['type'] == 'maxpool':
+                batch_size, H, W, C = A_prev.shape
+                grad = np.zeros_like(A_prev)
+                positions = self.pool_positions[i]
+                for n in range(batch_size):
+                    for c in range(C):
+                        for i_out in range(positions[n][c].shape[0]):
+                            for j_out in range(positions[n][c].shape[1]):
+                                pos_i, pos_j = positions[n][c][i_out, j_out]
+                                grad[n, pos_i, pos_j, c] = delta[n, i_out, j_out, c]
+                delta = grad
+
+            elif layer['type'] == 'conv2d':
+                dW, db, delta = self._conv2d_backward(A_prev, delta, self.weights[i])
+                self.weights[i], self.biases[i] = self.opt.update(
+                    self.optimizer_type, i, self.weights[i], dW, self.biases[i], db, learning_rate
+                )
+
+
+    def _conv2d_backward(self, X, delta, W):
+        batch_size, H, W_in, C_in = X.shape
+        kH, kW, C_in, F = W.shape
+        H_out, W_out = delta.shape[1], delta.shape[2]
+        dW = np.zeros_like(W)
+        db = np.zeros((F,))
+        dX = np.zeros_like(X)
+
+        for n in range(batch_size):
+            for f in range(F):
+                db[f] += np.sum(delta[n, :, :, f])
+                for i in range(H_out):
+                    for j in range(W_out):
+                        patch = X[n, i:i+kH, j:j+kW, :]
+                        dW[:, :, :, f] += patch * delta[n, i, j, f]
+                        dX[n, i:i+kH, j:j+kW, :] += W[:, :, :, f] * delta[n, i, j, f]
+        return dW, db, dX
+
+    def fit(self, X, y, epochs=10, learning_rate=0.001):
+        for epoch in range(epochs):
+            y_pred = self.forward(X)
+            self.backward(y, learning_rate)
+    def predict(self, X):
+        return self.forward(X)
